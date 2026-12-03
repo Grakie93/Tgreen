@@ -5,13 +5,19 @@ Auto-generated module skeleton.
 
 """Agent 上下文压缩与摘要策略模块。
 
-通过滑动窗口、关键消息保留与 LLM 摘要三层策略压缩对话上下文，
-在控制 token 预算的同时尽量保留任务关键信息。
+提供上下文窗口管理，当消息累积超出预算时按策略压缩为摘要。
+日期标记：2026-12-03
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Callable, List
+
+
+# 占位 LLM 摘要函数：真实环境替换为模型调用
+def _default_summarizer(text: str) -> str:
+    return f"[摘要] {text[:60]}..."
 
 
 @dataclass
@@ -21,75 +27,53 @@ class Message:
     role: str
     content: str
     tokens: int = 0
-    pinned: bool = False  # 关键消息，压缩时始终保留
 
     def __post_init__(self) -> None:
-        if self.tokens <= 0:
+        if not self.tokens:
             self.tokens = max(1, len(self.content) // 4)
-
-
-Summarizer = Callable[[List[Message]], str]
-
-
-def _default_summarizer(messages: List[Message]) -> str:
-    """占位摘要函数：真实场景替换为 LLM 调用。"""
-    joined = " | ".join(f"{m.role}: {m.content[:40]}" for m in messages)
-    return f"[摘要] 共 {len(messages)} 条消息：{joined}"
 
 
 @dataclass
 class ContextCompressor:
-    """上下文压缩器：在 token 预算内裁剪并摘要历史消息。
+    """上下文压缩器：在 token 预算内保留近期消息，旧消息折叠为摘要。
 
-    策略顺序：
-    1. 始终保留 pinned 消息与最近 window 条消息；
-    2. 溢出部分按时间顺序送入摘要函数，压缩为单条摘要消息；
-    3. 若仍超预算，则继续裁剪摘要之前的老消息。
+    策略：保留最近 keep_recent 条，更早的消息合并摘要后置于最前。
     """
 
-    budget: int = 2000
-    window: int = 6
-    summarizer: Summarizer = _default_summarizer
-    _summary_cache: Optional[Message] = field(default=None, init=False, repr=False)
+    max_tokens: int = 2000
+    keep_recent: int = 4
+    summarizer: Callable[[str], str] = _default_summarizer
+    messages: List[Message] = field(default_factory=list)
 
-    def _total(self, msgs: List[Message]) -> int:
-        return sum(m.tokens for m in msgs)
+    def add(self, role: str, content: str) -> None:
+        """追加一条消息并按需触发压缩。"""
+        self.messages.append(Message(role, content))
+        self.compress()
 
-    def compress(self, messages: List[Message]) -> List[Message]:
-        """返回压缩后的消息列表。"""
-        if self._total(messages) <= self.budget:
-            return list(messages)
+    def _total_tokens(self) -> int:
+        return sum(m.tokens for m in self.messages)
 
-        recent = messages[-self.window:]
-        old = messages[:-self.window]
-        pinned_old = [m for m in old if m.pinned]
-        to_summarize = [m for m in old if not m.pinned]
+    def compress(self) -> None:
+        """当总 token 超预算时压缩旧消息。"""
+        if self._total_tokens() <= self.max_tokens:
+            return
+        if len(self.messages) <= self.keep_recent:
+            # 无法保留全部近期消息，仅截断最早一条
+            self.messages.pop(0)
+            return
+        old, recent = self.messages[:-self.keep_recent], self.messages[-self.keep_recent:]
+        merged = "\n".join(f"{m.role}: {m.content}" for m in old)
+        summary = Message("system", self.summarizer(merged))
+        self.messages = [summary] + recent
 
-        result: List[Message] = []
-        if to_summarize:
-            summary_text = self.summarizer(to_summarize)
-            self._summary_cache = Message("system", summary_text)
-            result.append(self._summary_cache)
-        result.extend(pinned_old)
-        result.extend(recent)
-
-        # 超预算时从头裁剪非 pinned 消息（保留摘要）
-        while self._total(result) > self.budget and len(result) > 1:
-            for i, m in enumerate(result):
-                if not m.pinned and m is not self._summary_cache:
-                    result.pop(i)
-                    break
-            else:
-                break
-        return result
+    def render(self) -> str:
+        """渲染为可发送的上下文字符串。"""
+        return "\n".join(f"{m.role}: {m.content}" for m in self.messages)
 
 
-if __name__ == "__main__":
-    msgs = [Message("user", f"第 {i} 轮问题的详细内容描述" * 10) for i in range(20)]
-    msgs[2].pinned = True
-    compressor = ContextCompressor(budget=800, window=4)
-    print("原始 token:", sum(m.tokens for m in msgs))
-    out = compressor.compress(msgs)
-    for m in out:
-        print(f"[{m.role}] {m.content[:50]} (tokens={m.tokens})")
-    print("压缩后 token:", sum(m.tokens for m in out))
+if __name__ == '__main__':
+    cc = ContextCompressor(max_tokens=50, keep_recent=2)
+    for i in range(8):
+        cc.add("user", f"这是第 {i} 条较长的消息内容用于触发压缩逻辑测试。")
+    print(cc.render())
+    print("总 token:", sum(m.tokens for m in cc.messages))
