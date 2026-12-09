@@ -3,90 +3,96 @@ agnet Loop 设计框架
 Auto-generated module skeleton.
 """
 
-"""Agnetic Loop 设计框架 —— 极简事件循环与状态管理模块 (2026-12-09)。"""
-
+"""Agent Loop 设计框架：可插拔的思考-行动循环骨架。2026-12-09"""
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Protocol
 
 
-def default_llm_call(prompt: str) -> str:
-    """占位 LLM 调用接口，真实实现应替换此函数。"""
-    return f"[mock-llm] echo: {prompt}"
+class LLM(Protocol):
+    """LLM 占位接口：给定消息列表返回下一步动作描述。"""
+
+    def complete(self, messages: List[str]) -> str: ...
 
 
 @dataclass
-class LoopState:
-    """循环运行时状态，保存迭代轮次与历史记录。"""
-    iteration: int = 0
-    history: List[str] = field(default_factory=list)
-    done: bool = False
+class Step:
+    """单次循环迭代的记录。"""
+
+    index: int
+    thought: str
+    action: Optional[str] = None
+    observation: Optional[str] = None
 
 
-class AgneticLoop:
-    """Agnetic Loop 设计框架核心类。
+@dataclass
+class AgentLoop:
+    """Agent 主循环：反复执行 思考 -> 行动 -> 观察，直到结束或达到上限。
 
-    通过注册步骤函数（step）驱动一个可观测的循环，
-    每轮执行所有步骤，直到步骤标记完成或达到最大轮次。
+    工具以 name -> callable(arg) -> str 的形式注册；LLM 决定要调用哪个工具。
     """
 
-    def __init__(
-        self,
-        steps: Optional[List[Callable[[LoopState], LoopState]]] = None,
-        max_iterations: int = 5,
-        llm_call: Callable[[str], str] = default_llm_call,
-    ) -> None:
-        self.steps: List[Callable[[LoopState], LoopState]] = steps or []
-        self.max_iterations = max_iterations
-        self.llm_call = llm_call
-        self.state = LoopState()
+    llm: LLM
+    tools: Dict[str, Callable[[str], str]] = field(default_factory=dict)
+    max_steps: int = 5
 
-    def register(self, step: Callable[[LoopState], LoopState]) -> "AgneticLoop":
-        """注册一个步骤函数并返回自身以支持链式调用。"""
-        self.steps.append(step)
-        return self
+    def register(self, name: str, fn: Callable[[str], str]) -> None:
+        """注册一个可被调用的工具。"""
+        self.tools[name] = fn
 
-    def run(self, seed_prompt: str = "") -> LoopState:
-        """启动循环，返回最终状态。"""
-        if seed_prompt:
-            self.state.history.append(self.llm_call(seed_prompt))
-        while not self.state.done and self.state.iteration < self.max_iterations:
-            self.state.iteration += 1
-            for step in self.steps:
-                self.state = step(self.state)
-                if self.state.done:
-                    break
-        return self.state
+    def _parse(self, raw: str) -> tuple[str, Optional[str], Optional[str]]:
+        """解析 LLM 输出，格式约定为 'tool:arg' 或空表示结束。"""
+        raw = raw.strip()
+        if not raw:
+            return "", None, None
+        if ":" in raw:
+            name, arg = raw.split(":", 1)
+            return raw, name.strip(), arg.strip()
+        return raw, None, None
 
-    def snapshot(self) -> Dict[str, Any]:
-        """导出当前状态快照，便于日志或调试。"""
-        return {
-            "iteration": self.state.iteration,
-            "done": self.state.done,
-            "history_len": len(self.state.history),
-        }
+    def _act(self, name: Optional[str], arg: Optional[str]) -> Optional[str]:
+        """执行工具，返回观察结果；未知工具给出错误信息。"""
+        if not name:
+            return None
+        fn = self.tools.get(name)
+        if fn is None:
+            return f"未知工具: {name}"
+        try:
+            return fn(arg or "")
+        except Exception as exc:  # 工具异常不应中断循环
+            return f"工具异常: {exc}"
+
+    def run(self, task: str) -> List[Step]:
+        """执行循环并返回完整轨迹。"""
+        history: List[Step] = []
+        messages = [task]
+        for i in range(self.max_steps):
+            raw = self.llm.complete(messages)
+            thought, name, arg = self._parse(raw)
+            if not thought:
+                break
+            obs = self._act(name, arg)
+            history.append(Step(i, thought, name, obs))
+            if obs is None:
+                break
+            messages.append(f"{thought} -> {obs}")
+        return history
 
 
-def logging_step(state: LoopState) -> LoopState:
-    """示例步骤：记录时间戳到历史。"""
-    state.history.append(f"t={time.time():.2f}")
-    return state
+class MockLLM:
+    """演示用 LLM：按预设脚本依次返回动作。"""
 
+    def __init__(self, script: List[str]) -> None:
+        self._script = list(script)
 
-def finish_after(state: LoopState, threshold: int = 3) -> Callable[[LoopState], LoopState]:
-    """生成一个在达到阈值轮次后结束循环的步骤。"""
-    def _step(s: LoopState) -> LoopState:
-        if s.iteration >= threshold:
-            s.done = True
-        return s
-    return _step
+    def complete(self, messages: List[str]) -> str:
+        return self._script.pop(0) if self._script else ""
 
 
 if __name__ == "__main__":
-    loop = AgneticLoop(max_iterations=5)
-    loop.register(logging_step).register(finish_after(threshold=3))
-    final = loop.run(seed_prompt="start the agentic loop")
-    print("final state:", loop.snapshot())
-    print("history:", final.history)
+    loop = AgentLoop(MockLLM(["calc:2+3", "echo:done", ""]))
+    loop.register("calc", lambda s: str(eval(s)))  # 演示用
+    loop.register("echo", lambda s: s.upper())
+    for step in loop.run("计算 2+3 并返回"):
+        print(step)
