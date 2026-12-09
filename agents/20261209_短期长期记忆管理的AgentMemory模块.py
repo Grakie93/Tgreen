@@ -3,93 +3,77 @@
 Auto-generated module skeleton.
 """
 
-"""Agent memory module managing short-term and long-term memory (2026-12-09)."""
+"""短期/长期记忆管理模块 (2026-12-09)。
 
+短期记忆为容量有限的滑动窗口，长期记忆按重要度阈值沉淀并支持检索。
+"""
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict, List, Optional
 
 
 @dataclass
 class MemoryItem:
-    """A single memory record with content, importance and timestamps."""
+    """单条记忆。"""
     content: str
-    importance: float = 0.5
-    created_at: float = field(default_factory=time.time)
-    last_access: float = field(default_factory=time.time)
-    access_count: int = 0
+    score: float = 0.5          # 重要度 0~1
+    ts: float = field(default_factory=time.time)
+    meta: Dict[str, Any] = field(default_factory=dict)
 
 
-class MemoryManager:
-    """Manage an agent's short-term buffer and long-term store.
+class AgentMemory:
+    """短期+长期双轨记忆管理器。
 
-    Short-term memory holds recent items in a bounded FIFO list. When full,
-    the lowest-scored item is evicted and, if important enough, promoted to
-    long-term memory. Long-term memory is keyed by a stable id and retrieved
-    by query keywords plus recency/importance scoring.
+    - 短期记忆：固定容量 deque，超出即淘汰，保证上下文精简。
+    - 长期记忆：短期淘汰或高分条目沉淀，按关键词召回。
     """
 
-    def __init__(self, short_capacity: int = 5, promote_threshold: float = 0.6) -> None:
-        self.short_capacity = short_capacity
-        self.promote_threshold = promote_threshold
-        self.short_term: List[MemoryItem] = []
-        self.long_term: Dict[str, MemoryItem] = {}
+    def __init__(self, short_limit: int = 8, long_threshold: float = 0.7) -> None:
+        self.short_limit = short_limit
+        self.long_threshold = long_threshold
+        self._short: Deque[MemoryItem] = deque(maxlen=short_limit)
+        self._long: List[MemoryItem] = []
 
-    # ---------- 短期记忆 ----------
-    def add_short(self, content: str, importance: float = 0.5) -> None:
-        """Add an item to short-term memory, evicting/promoting as needed."""
-        item = MemoryItem(content, importance)
-        if len(self.short_term) >= self.short_capacity:
-            victim = min(self.short_term, key=lambda m: (m.importance, m.last_access))
-            self.short_term.remove(victim)
-            if victim.importance >= self.promote_threshold:
-                self.promote(victim)
-        self.short_term.append(item)
+    def add(self, content: str, score: float = 0.5, **meta: Any) -> None:
+        """写入记忆；高分或短期溢出条目转入长期记忆。"""
+        item = MemoryItem(content=content, score=score, meta=meta)
+        if self._short.maxlen and len(self._short) == self._short.maxlen:
+            self._long.append(self._short[0])  # 淘汰项沉淀
+        self._short.append(item)
+        if score >= self.long_threshold:
+            self._long.append(item)
 
-    def promote(self, item: MemoryItem) -> None:
-        """Move an item into long-term memory under a stable key."""
-        self.long_term[item.content] = item
+    def short_context(self, limit: Optional[int] = None) -> List[str]:
+        """取最近 N 条短期记忆（按时间正序）。"""
+        items = list(self._short)[-(limit or self.short_limit):]
+        return [i.content for i in items]
 
-    # ---------- 长期记忆 ----------
-    def add_long(self, content: str, importance: float = 0.8) -> None:
-        """Directly insert an item into long-term memory."""
-        self.long_term[content] = MemoryItem(content, importance)
+    def recall(self, keyword: str, top_k: int = 3) -> List[str]:
+        """从长期记忆中按关键词与重要度召回。"""
+        hits = [i for i in self._long if keyword in i.content]
+        hits.sort(key=lambda i: i.score, reverse=True)
+        return [i.content for i in hits[:top_k]]
 
-    def _score(self, item: MemoryItem, now: float) -> float:
-        """Score = importance + recency bonus + access frequency bonus."""
-        recency = 1.0 / (1.0 + (now - item.last_access))
-        return item.importance + 0.3 * recency + 0.05 * min(item.access_count, 10)
+    def forget(self, keyword: str) -> int:
+        """删除长期记忆中匹配项，返回删除数量。"""
+        before = len(self._long)
+        self._long = [i for i in self._long if keyword not in i.content]
+        return before - len(self._long)
 
-    def recall(self, query: str, top_k: int = 3) -> List[str]:
-        """Retrieve relevant memories from both tiers by keyword + score."""
-        now = time.time()
-        candidates: List[MemoryItem] = list(self.short_term) + list(self.long_term.values())
-        matched = [m for m in candidates if query.lower() in m.content.lower()]
-        if not matched:
-            matched = candidates
-        matched.sort(key=lambda m: self._score(m, now), reverse=True)
-        result = matched[:top_k]
-        for m in result:
-            m.last_access = now
-            m.access_count += 1
-        return [m.content for m in result]
-
-    def stats(self) -> Dict[str, Any]:
-        """Return a snapshot of memory usage."""
-        return {"short": len(self.short_term), "long": len(self.long_term)}
+    def stats(self) -> Dict[str, int]:
+        """记忆容量统计。"""
+        return {"short": len(self._short), "long": len(self._long)}
 
 
-if __name__ == "__main__":
-    mm = MemoryManager(short_capacity=3)
-    mm.add_short("user prefers Python", importance=0.9)
-    mm.add_short("meeting at 10am", importance=0.2)
-    mm.add_short("budget is 5000", importance=0.5)
-    mm.add_short("deadline moved to Friday", importance=0.7)  # 触发淘汰/晋升
-    mm.add_long("project uses PostgreSQL", importance=0.8)
-
-    print("stats:", mm.stats())
-    print("recall 'python':", mm.recall("python"))
-    print("recall 'deadline':", mm.recall("deadline"))
-    print("long-term:", list(mm.long_term.keys()))
+if __name__ == '__main__':
+    mem = AgentMemory(short_limit=3, long_threshold=0.8)
+    mem.add("用户偏好简洁回答", score=0.9)
+    mem.add("今天讨论数据库索引", score=0.4)
+    mem.add("用户名为 Alice", score=0.85)
+    mem.add("临时草稿内容", score=0.2)
+    print("short:", mem.short_context())
+    print("recall 用户:", mem.recall("用户"))
+    print("stats:", mem.stats())
