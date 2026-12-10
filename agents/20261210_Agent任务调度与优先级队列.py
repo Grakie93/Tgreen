@@ -3,82 +3,122 @@ Agent 任务调度与优先级队列
 Auto-generated module skeleton.
 """
 
-"""Agent 任务调度与优先级队列模块。日期标记: 2026-12-10。"""
+"""Agent 任务调度与优先级队列模块。
+
+针对 Agent 场景的轻量任务调度器：按 (优先级, 提交序) 出队，
+支持基于时间戳的延迟任务、失败重试与取消。
+日期标记: 2026-12-10
+"""
+
 from __future__ import annotations
+
 import heapq
 import itertools
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 @dataclass(order=True)
 class Task:
-    """可调度任务。排序键为 (-priority, seq)，priority 越大越先出队。"""
+    """可调度任务。
+
+    排序键为 (优先级, 序号)，优先级数值越小越先执行；
+    序号保证同优先级任务按提交顺序 FIFO 出队。
+    """
+
     priority: int
-    seq: int
-    name: str = field(compare=False)
-    fn: Callable[[], Any] = field(compare=False, default=lambda: None)
-    created: float = field(compare=False, default_factory=time.time)
+    seq: int = field(default=0, compare=True)
+    name: str = field(default="", compare=False)
+    run_at: float = field(default=0.0, compare=False)
+    max_retries: int = field(default=0, compare=False)
+    retries: int = field(default=0, compare=False)
+    cancelled: bool = field(default=False, compare=False)
+    payload: Dict[str, object] = field(default_factory=dict, compare=False)
 
 
 class AgentScheduler:
-    """基于优先级堆的 Agent 任务调度器，支持入队、取消与批量执行。"""
+    """Agent 任务调度器：优先级队列 + 延迟就绪 + 重试。"""
 
     def __init__(self) -> None:
         self._heap: List[Task] = []
         self._counter = itertools.count()
-        self._by_name: Dict[str, Task] = {}
+        self._pending: Dict[str, Task] = {}
 
-    def submit(self, name: str, fn: Callable[[], Any], priority: int = 0) -> Task:
-        """提交任务；同名任务会被覆盖（旧任务惰性失效）。"""
-        task = Task(priority, next(self._counter), name, fn)
-        self._by_name[name] = task
+    def submit(
+        self,
+        name: str,
+        priority: int = 5,
+        delay: float = 0.0,
+        max_retries: int = 0,
+        **payload: object,
+    ) -> Task:
+        """提交任务；delay 秒后才可执行，返回任务对象。"""
+        task = Task(
+            priority=priority,
+            seq=next(self._counter),
+            name=name,
+            run_at=time.time() + max(delay, 0.0),
+            max_retries=max_retries,
+            payload=dict(payload),
+        )
+        self._pending[name] = task
         heapq.heappush(self._heap, task)
         return task
 
     def cancel(self, name: str) -> bool:
-        """按名称取消任务，返回是否成功。"""
-        return self._by_name.pop(name, None) is not None
+        """按名称取消尚未执行的任务。"""
+        task = self._pending.pop(name, None)
+        if task is None:
+            return False
+        task.cancelled = True
+        return True
 
-    def _pop_valid(self) -> Optional[Task]:
-        """弹出未取消且仍为最新同名任务的有效任务。"""
+    def _next_ready(self, now: float) -> Optional[Task]:
+        """弹出最早就绪的有效任务，跳过取消项。"""
         while self._heap:
-            task = heapq.heappop(self._heap)
-            if self._by_name.get(task.name) is task:
-                del self._by_name[task.name]
-                return task
+            task = self._heap[0]
+            if task.cancelled:
+                heapq.heappop(self._heap)
+                continue
+            if task.run_at > now:
+                return None
+            heapq.heappop(self._heap)
+            self._pending.pop(task.name, None)
+            return task
         return None
 
-    def pending(self) -> int:
-        """返回当前有效待执行任务数量。"""
-        return len(self._by_name)
-
-    def run_all(self) -> List[tuple[str, Any]]:
-        """按优先级依次执行全部任务，返回 (名称, 结果) 列表。"""
-        results: List[tuple[str, Any]] = []
-        while (task := self._pop_valid()) is not None:
-            try:
-                results.append((task.name, task.fn()))
-            except Exception as exc:  # 单任务失败不影响后续调度
-                results.append((task.name, f"ERROR: {exc}"))
-        return results
-
-    def run_next(self) -> Optional[tuple[str, Any]]:
-        """执行单个最高优先级任务。"""
-        task = self._pop_valid()
+    def run_once(self, handler: Callable[[Task], bool]) -> Optional[Task]:
+        """执行一个就绪任务；handler 返回 False 则按策略重试。"""
+        task = self._next_ready(time.time())
         if task is None:
             return None
-        return task.name, task.fn()
+        ok = handler(task)
+        if not ok and task.retries < task.max_retries:
+            task.retries += 1
+            task.run_at = time.time() + 0.1 * task.retries  # 简单退避
+            task.seq = next(self._counter)
+            self._pending[task.name] = task
+            heapq.heappush(self._heap, task)
+        return task
+
+    def pending_count(self) -> int:
+        """当前未完成任务数（含冷却中的重试任务）。"""
+        return len(self._pending)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     scheduler = AgentScheduler()
-    scheduler.submit("plan", lambda: "规划完成", priority=5)
-    scheduler.submit("search", lambda: "检索结果", priority=8)
-    scheduler.submit("summarize", lambda: "摘要生成", priority=3)
-    scheduler.submit("legacy", lambda: "旧任务", priority=9)
-    scheduler.cancel("legacy")
-    print("待执行:", scheduler.pending())
-    for name, result in scheduler.run_all():
-        print(f"[{name}] {result}")
+    scheduler.submit("low-priority", priority=9)
+    scheduler.submit("high-priority", priority=1)
+    scheduler.submit("retry-me", priority=3, max_retries=2, fail=True)
+    scheduler.cancel("low-priority")
+
+    def handle(task: Task) -> bool:
+        print(f"run: {task.name} (retry={task.retries})")
+        return not task.payload.get("fail")
+
+    while scheduler.pending_count() > 0:
+        if scheduler.run_once(handle) is None:
+            time.sleep(0.05)
+    print("all tasks done")
