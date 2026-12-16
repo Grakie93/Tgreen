@@ -3,117 +3,117 @@ LLM 会话缓存按 TTL 自动清理工具
 Auto-generated module skeleton.
 """
 
-"""LLM 会话缓存按 TTL 自动清理工具。日期标记 2026-12-16。"""
-
+"""LLM 会话缓存 TTL 自动清理工具。日期标记: 2026-12-16。"""
 from __future__ import annotations
 
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 
 @dataclass
-class CacheEntry:
-    """单条会话缓存记录。"""
-
-    key: str
-    value: Any
+class SessionEntry:
+    """单条会话缓存条目。"""
+    session_id: str
+    payload: Any
     created_at: float
     ttl: float
     last_access: float = field(default=0.0)
 
-    @property
-    def expires_at(self) -> float:
-        """过期时间戳。"""
-        return self.created_at + self.ttl
-
     def is_expired(self, now: Optional[float] = None) -> bool:
-        """判断是否已过期。"""
-        return (now if now is not None else time.time()) >= self.expires_at
+        now = time.time() if now is None else now
+        return now - self.created_at >= self.ttl
+
+    def touch(self, now: Optional[float] = None) -> None:
+        self.last_access = time.time() if now is None else now
 
 
 class SessionCache:
-    """带 TTL 的线程安全会话缓存，支持自动/手动清理过期条目。"""
+    """基于 TTL 的 LLM 会话缓存，支持自动清理过期条目。
 
-    def __init__(self, default_ttl: float = 60.0, sweep_interval: float = 10.0) -> None:
-        self._default_ttl = default_ttl
-        self._sweep_interval = sweep_interval
-        self._store: Dict[str, CacheEntry] = {}
-        self._lock = threading.RLock()
-        self._stop_event = threading.Event()
-        self._sweeper: Optional[threading.Thread] = None
+    采用惰性清理 + 定期扫描两种策略：读写时顺带清理，另有 sweep 主动回收。
+    """
 
-    def set(self, key: str, value: Any, ttl: Optional[float] = None) -> None:
-        """写入缓存条目，未指定 ttl 时使用默认值。"""
+    def __init__(self, default_ttl: float = 300.0, max_size: int = 1024) -> None:
+        self.default_ttl = default_ttl
+        self.max_size = max_size
+        self._entries: Dict[str, SessionEntry] = {}
+        self._expired_count: int = 0
+
+    def set(self, session_id: str, payload: Any, ttl: Optional[float] = None) -> SessionEntry:
+        """写入或覆盖会话；TTL 未指定时使用默认值。"""
         now = time.time()
-        entry = CacheEntry(key, value, now, self._default_ttl if ttl is None else ttl, now)
-        with self._lock:
-            self._store[key] = entry
+        entry = SessionEntry(session_id, payload, now, ttl if ttl is not None else self.default_ttl, now)
+        self._entries[session_id] = entry
+        if len(self._entries) > self.max_size:
+            self._evict_oldest()
+        return entry
 
-    def get(self, key: str, default: Any = None) -> Any:
-        """读取缓存，过期则删除并返回默认值。"""
+    def get(self, session_id: str) -> Optional[Any]:
+        """读取会话；过期则删除并返回 None。"""
+        entry = self._entries.get(session_id)
+        if entry is None:
+            return None
+        if entry.is_expired():
+            self._remove(session_id)
+            return None
+        entry.touch()
+        return entry.payload
+
+    def delete(self, session_id: str) -> bool:
+        """显式删除会话。"""
+        return self._remove(session_id)
+
+    def sweep(self) -> int:
+        """扫描并清理所有过期条目，返回清理数量。"""
         now = time.time()
-        with self._lock:
-            entry = self._store.get(key)
-            if entry is None:
-                return default
-            if entry.is_expired(now):
-                self._store.pop(key, None)
-                return default
-            entry.last_access = now
-            return entry.value
+        expired = [sid for sid, e in self._entries.items() if e.is_expired(now)]
+        for sid in expired:
+            self._remove(sid)
+        return len(expired)
 
-    def delete(self, key: str) -> bool:
-        """显式删除条目，返回是否存在。"""
-        with self._lock:
-            return self._store.pop(key, None) is not None
+    def schedule_sweep(self, interval: float, callback: Optional[Callable[[int], None]] = None) -> Callable[[], int]:
+        """返回一个可重复调用的清理函数，供外部调度器按 interval 周期执行。"""
+        last_run = 0.0
 
-    def sweep(self) -> List[str]:
-        """清理所有过期条目，返回被清理的 key 列表。"""
-        now = time.time()
-        with self._lock:
-            expired = [k for k, e in self._store.items() if e.is_expired(now)]
-            for k in expired:
-                del self._store[k]
-        return expired
+        def _run() -> int:
+            nonlocal last_run
+            now = time.time()
+            if now - last_run < interval:
+                return 0
+            last_run = now
+            removed = self.sweep()
+            if callback and removed:
+                callback(removed)
+            return removed
 
-    def size(self) -> int:
-        """当前条目数量（含未清理的过期条目）。"""
-        with self._lock:
-            return len(self._store)
+        return _run
 
-    def start_auto_cleanup(self, on_sweep: Optional[Callable[[List[str]], None]] = None) -> None:
-        """启动后台线程，按 sweep_interval 周期清理。"""
-        if self._sweeper and self._sweeper.is_alive():
-            return
-        self._stop_event.clear()
+    def stats(self) -> Dict[str, int]:
+        """返回缓存统计信息。"""
+        return {"size": len(self._entries), "expired_removed": self._expired_count}
 
-        def _run() -> None:
-            while not self._stop_event.wait(self._sweep_interval):
-                removed = self.sweep()
-                if removed and on_sweep:
-                    on_sweep(removed)
+    def _remove(self, session_id: str) -> bool:
+        entry = self._entries.pop(session_id, None)
+        if entry is None:
+            return False
+        self._expired_count += 1
+        return True
 
-        self._sweeper = threading.Thread(target=_run, daemon=True, name="session-cache-sweeper")
-        self._sweeper.start()
-
-    def stop_auto_cleanup(self) -> None:
-        """停止后台清理线程。"""
-        self._stop_event.set()
-        if self._sweeper:
-            self._sweeper.join(timeout=1.0)
-            self._sweeper = None
+    def _evict_oldest(self) -> None:
+        oldest = min(self._entries.values(), key=lambda e: e.last_access)
+        self._remove(oldest.session_id)
 
 
 if __name__ == "__main__":
-    cache = SessionCache(default_ttl=0.3, sweep_interval=0.2)
-    cache.set("session:1", "hello", ttl=0.5)
-    cache.set("session:2", "world", ttl=0.1)
-    print("get session:1 ->", cache.get("session:1"))
-    time.sleep(0.15)
-    print("sweep removed:", cache.sweep())
-    cache.start_auto_cleanup(on_sweep=lambda ks: print("auto removed:", ks))
-    time.sleep(0.5)
-    print("size after auto cleanup:", cache.size())
-    cache.stop_auto_cleanup()
+    cache = SessionCache(default_ttl=0.2, max_size=3)
+    cache.set("s1", {"msg": "hello"})
+    cache.set("s2", {"msg": "world"}, ttl=5.0)
+    print("读取 s1:", cache.get("s1"))
+    print("读取 s2:", cache.get("s2"))
+    time.sleep(0.25)
+    removed = cache.sweep()
+    print("过期清理数量:", removed)
+    print("s1 已失效:", cache.get("s1") is None)
+    print("s2 仍有效:", cache.get("s2") is not None)
+    print("统计:", cache.stats())
