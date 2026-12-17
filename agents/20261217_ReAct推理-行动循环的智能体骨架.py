@@ -3,81 +3,93 @@ ReAct 推理-行动循环的智能体骨架
 Auto-generated module skeleton.
 """
 
-"""ReAct 推理-行动循环智能体骨架。
-
-日期标记: 2026-12-17
-"""
+"""ReAct 推理-行动循环智能体骨架 (2026-12-17)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List
-
-Thought = str
-Action = str | None
-Observation = str
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 @dataclass
 class Step:
-    """记录一次循环中的推理与行动结果。"""
-
-    thought: Thought
-    action: Action
-    observation: Observation
-
-
-Tool = Callable[[str], str]
+    """单步记录：包含思考文本、行动名与行动观察结果。"""
+    thought: str
+    action: Optional[str] = None
+    action_input: Any = None
+    observation: Optional[str] = None
 
 
-def llm_think(question: str, history: List[Step]) -> tuple[str, Action]:
-    """占位 LLM 推理：返回 (thought, action)。action 为 None 表示可结束。"""
-    if history:
-        return ("已获得答案，准备结束。", None)
-    return ("需要调用工具查询。", "search")
+def placeholder_llm(prompt: str) -> str:
+    """LLM 调用占位函数，真实项目中替换为模型接口。
+
+    返回格式约定为 "Thought: ...\\nAction: ...\\nActionInput: ..." 或
+    "Thought: ...\\nFinalAnswer: ..."。
+    """
+    if "FINAL" in prompt:
+        return "Thought: 已有足够信息。\nFinalAnswer: 42"
+    return "Thought: 需要先查询工具。\nAction: lookup\nActionInput: key"
 
 
 class ReActAgent:
-    """基于 ReAct 范式的推理-行动循环智能体。
+    """ReAct 风格智能体：交替执行推理与行动直至得出最终答案。
 
-    每轮先由 LLM 产出思考与行动，再执行工具得到观察，
-    直到给出最终答案或达到最大步数。
+    属性:
+        tools: 工具名到可调用对象的映射，签名 (Any) -> str。
+        llm: 接收 prompt 字符串并返回文本的模型函数。
+        max_steps: 最大循环步数，防止无限循环。
+        history: 已完成的 Step 列表。
     """
 
-    def __init__(self, tools: Dict[str, Tool], max_steps: int = 5,
-                 think: Callable[[str, List[Step]], tuple[str, Action]] = llm_think) -> None:
+    def __init__(self, tools: Dict[str, Callable[[Any], str]],
+                 llm: Callable[[str], str] = placeholder_llm,
+                 max_steps: int = 5) -> None:
         self.tools = tools
+        self.llm = llm
         self.max_steps = max_steps
-        self.think = think
         self.history: List[Step] = []
 
-    def _run_tool(self, action: str, arg: str) -> str:
-        """执行工具，缺少工具或异常时返回错误文本。"""
-        tool = self.tools.get(action)
-        if tool is None:
-            return f"error: unknown tool {action}"
-        try:
-            return tool(arg)
-        except Exception as exc:  # noqa: BLE001
-            return f"error: {exc}"
+    def _build_prompt(self, question: str) -> str:
+        """拼接历史观察结果与当前问题，构造一次 LLM 输入。"""
+        lines = [f"Question: {question}"]
+        for i, step in enumerate(self.history, 1):
+            lines.append(f"Step {i} Thought: {step.thought}")
+            if step.action:
+                lines.append(f"Step {i} Action: {step.action}")
+                lines.append(f"Step {i} Observation: {step.observation}")
+        return "\n".join(lines)
+
+    def _parse(self, text: str) -> Tuple[str, Optional[str], Any, Optional[str]]:
+        """解析 LLM 输出，返回 (思考, 行动名, 行动输入, 最终答案)。"""
+        thought, action, action_input, final = "", None, None, None
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("Thought:"):
+                thought = line[len("Thought:"):].strip()
+            elif line.startswith("ActionInput:"):
+                action_input = line[len("ActionInput:"):].strip()
+            elif line.startswith("Action:"):
+                action = line[len("Action:"):].strip()
+            elif line.startswith("FinalAnswer:"):
+                final = line[len("FinalAnswer:"):].strip()
+        return thought, action, action_input, final
 
     def run(self, question: str) -> str:
-        """运行完整循环，返回最终答案或终止原因。"""
-        self.history.clear()
+        """运行推理-行动循环，返回最终答案；超步数则返回兜底文本。"""
         for _ in range(self.max_steps):
-            thought, action = self.think(question, self.history)
-            if action is None:
-                self.history.append(Step(thought, None, ""))
-                return thought
-            observation = self._run_tool(action, question)
-            self.history.append(Step(thought, action, observation))
-        return f"达到最大步数 {self.max_steps}，未得出结论"
+            thought, action, action_input, final = self._parse(
+                self.llm(self._build_prompt(question)))
+            if final is not None:
+                self.history.append(Step(thought=thought))
+                return final
+            handler = self.tools.get(action or "")
+            observation = (handler(action_input) if handler
+                           else f"未知工具: {action}")
+            self.history.append(Step(thought, action, action_input, observation))
+        return "达到最大步数，未能得出结论。"
 
 
 if __name__ == "__main__":
-    def search_tool(q: str) -> str:
-        return f"搜索结果: 关于「{q}」的资料"
-
-    agent = ReActAgent(tools={"search": search_tool}, max_steps=3)
-    print("最终答案:", agent.run("ReAct 是什么"))
-    for i, s in enumerate(agent.history, 1):
-        print(f"[{i}] thought={s.thought!r} action={s.action!r} obs={s.observation!r}")
+    agent = ReActAgent(tools={"lookup": lambda k: f"{k} values 42"})
+    print(agent.run("查一下 key 对应的数值"))
+    for s in agent.history:
+        print(f"- {s.thought} | {s.action} -> {s.observation}")
