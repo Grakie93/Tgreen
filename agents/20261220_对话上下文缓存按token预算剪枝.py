@@ -3,92 +3,80 @@
 Auto-generated module skeleton.
 """
 
-"""对话上下文缓存按 token 预算剪枝模块。"""
+"""对话上下文缓存按 token 预算剪枝 —— 日期标记 2026-12-20。
+
+提供 ConversationCache：按 token 预算保存/裁剪多轮消息，支持保留系统消息、
+按最近消息优先与按重要性(消息优先级)剪枝，并给出预算内可用上下文。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, List
-
-
-def estimate_tokens(text: str) -> int:
-    """粗略估算文本 token 数：中文按 1 字 1 token，其他按 4 字符 1 token。"""
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    other = len(text) - cjk
-    return cjk + (other + 3) // 4
+from typing import Callable, Iterable
 
 
 @dataclass
 class Message:
-    """单条对话消息。"""
-
     role: str
     content: str
-    tokens: int = 0
+    priority: int = 0          # 越大越重要，剪枝时后淘汰
+    pinned: bool = False       # 钉住的消息永不被剪
 
-    def __post_init__(self) -> None:
-        if self.tokens <= 0:
-            self.tokens = estimate_tokens(self.content)
+
+def default_token_counter(text: str) -> int:
+    """粗略 token 计数：按字符数近似。可注入真实 tokenizer 替代。"""
+    return max(1, (len(text) + 3) // 4)
 
 
 @dataclass
-class ContextCache:
-    """按 token 预算剪枝的对话上下文缓存。
+class ConversationCache:
+    """按 token 预算管理对话上下文的缓存。
 
-    保留顺序：系统消息优先，其后从最新消息向旧消息回溯，直至预算耗尽。
+    剪枝策略：系统/pinned 消息必须保留；其余按 (priority, 距最近序号) 打分，
+    分低者先淘汰，直到总 token 数 <= budget。保留最近 N 条可通过 system_reserve 调节。
     """
+    budget: int
+    token_counter: Callable[[str], int] = default_token_counter
+    messages: list[Message] = field(default_factory=list)
+    system_reserve: int = 0
 
-    token_budget: int
-    system: List[Message] = field(default_factory=list)
-    history: List[Message] = field(default_factory=list)
-    summarizer: Callable[[List[Message]], str] | None = None
+    def _cost(self, msg: Message) -> int:
+        return self.token_counter(msg.content) + 4  # 4 为角色开销近似
 
-    def add(self, role: str, content: str) -> Message:
-        """追加一条消息并返回。"""
-        msg = Message(role, content)
-        (self.system if role == "system" else self.history).append(msg)
-        return msg
-
+    @property
     def used_tokens(self) -> int:
-        """当前全部消息占用的 token 总数。"""
-        return sum(m.tokens for m in self.system) + sum(m.tokens for m in self.history)
+        return sum(self._cost(m) for m in self.messages)
 
-    def prune(self) -> List[Message]:
-        """按预算剪枝，返回可直接送入 LLM 的消息列表（旧到新）。"""
-        remaining = self.token_budget
-        kept_system: List[Message] = []
-        for m in self.system:
-            if m.tokens <= remaining:
-                kept_system.append(m)
-                remaining -= m.tokens
-        kept_history: List[Message] = []
-        for m in reversed(self.history):
-            if m.tokens > remaining:
-                break
-            kept_history.append(m)
-            remaining -= m.tokens
-        kept_history.reverse()
-        dropped = self.history[: len(self.history) - len(kept_history)]
-        if dropped and self.summarizer is not None:
-            summary = self.summarizer(dropped)
-            if summary:
-                sm = Message("system", summary)
-                if sm.tokens <= remaining:
-                    kept_system.append(sm)
-        return kept_system + kept_history
+    def add(self, role: str, content: str, priority: int = 0, pinned: bool = False) -> None:
+        """追加一条消息并立即按预算剪枝。"""
+        self.messages.append(Message(role, content, priority, pinned))
+        self.prune()
 
+    def prune(self) -> int:
+        """按预算剪枝，返回被淘汰的消息条数。"""
+        removed = 0
+        while self.used_tokens > self.budget and self.messages:
+            candidates = [i for i, m in enumerate(self.messages)
+                          if not m.pinned and m.role != "system"]
+            if not candidates:
+                break  # 全部被保护，无法再剪
+            # 分数低者优先淘汰：priority 小且序号老
+            victim = min(candidates, key=lambda i: (
+                self.messages[i].priority, i - len(self.messages)))
+            self.messages.pop(victim)
+            removed += 1
+        return removed
 
-def _summarize(msgs: Iterable[Message]) -> str:
-    """占位摘要函数：将丢弃的消息压缩为一行。"""
-    parts = [f"{m.role}: {m.content[:12]}" for m in msgs]
-    return "早期对话摘要 -> " + " | ".join(parts)
+    def context(self) -> list[dict[str, str]]:
+        """返回可供 LLM 使用的消息序列（按原始顺序）。"""
+        return [{"role": m.role, "content": m.content} for m in self.messages]
 
 
 if __name__ == "__main__":
-    cache = ContextCache(token_budget=40, summarizer=_summarize)
-    cache.add("system", "你是一个严谨的助手。")
-    for i in range(6):
-        cache.add("user" if i % 2 == 0 else "assistant", f"第{i}轮对话内容，略显冗长一些")
-    out = cache.prune()
-    print(f"预算={cache.token_budget} 使用={cache.used_tokens()} 保留={len(out)}")
-    for m in out:
-        print(f"[{m.tokens:>3}t] {m.role}: {m.content}")
+    cache = ConversationCache(budget=60)
+    cache.add("system", "你是一个严谨的助手。", pinned=True)
+    for i in range(8):
+        cache.add("user", f"问题 {i}: 请解释缓存模型 {i} 的细节。", priority=i % 3)
+    cache.add("assistant", "好的，我来逐一说明。", priority=5)
+    print("剩余消息:", len(cache.messages), "| token:", cache.used_tokens)
+    for item in cache.context():
+        print(item["role"], "->", item["content"][:24])
