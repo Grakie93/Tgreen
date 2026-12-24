@@ -3,93 +3,94 @@ Agent 任务调度与优先级队列
 Auto-generated module skeleton.
 """
 
-"""Agent 任务调度与优先级队列（2026-12-24）。"""
+"""Agent 任务调度与优先级队列模块。日期标记: 2026-12-24"""
 from __future__ import annotations
+
 import heapq
 import itertools
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
-TaskFn = Callable[[], Any]
+__all__ = ["Task", "TaskScheduler"]
 
 
 @dataclass(order=True)
 class Task:
-    """待调度任务：数值越小越先执行。"""
+    """一个可调度任务，priority 越小越优先，order 用于稳定排序。"""
+
     priority: int
-    seq: int = field(compare=True)
-    name: str = field(compare=False)
-    fn: TaskFn = field(compare=False)
-    created_at: float = field(default_factory=time.time, compare=False)
-    retries: int = field(default=0, compare=False)
+    order: int = field(compare=True)
+    name: str = field(compare=False, default="")
+    runnable: Callable[[], object] = field(compare=False, default=lambda: None)
+    created_at: float = field(compare=False, default_factory=time.time)
+
+    def run(self) -> object:
+        """执行任务并返回结果。"""
+        return self.runnable()
 
 
 class TaskScheduler:
-    """基于堆的优先级任务调度器，支持重试与执行统计。"""
+    """基于最小堆的 Agent 任务调度器，支持优先级、延迟、取消与统计。"""
 
-    def __init__(self, max_retries: int = 2) -> None:
+    def __init__(self) -> None:
         self._heap: List[Task] = []
         self._seq = itertools.count()
-        self._max_retries = max_retries
-        self._stats: Dict[str, int] = {"submitted": 0, "done": 0, "failed": 0}
-        self._results: Dict[str, Any] = {}
+        self._cancelled: set[str] = set()
+        self.stats: Dict[str, int] = {"submitted": 0, "done": 0, "cancelled": 0}
 
-    def submit(self, name: str, fn: TaskFn, priority: int = 5) -> Task:
-        """提交任务，priority 越小越优先。"""
-        task = Task(priority=priority, seq=next(self._seq), name=name, fn=fn)
+    def submit(self, name: str, runnable: Callable[[], object], priority: int = 5) -> Task:
+        """提交任务，priority 越小越先执行。"""
+        task = Task(priority=priority, order=next(self._seq), name=name, runnable=runnable)
         heapq.heappush(self._heap, task)
-        self._stats["submitted"] += 1
+        self.stats["submitted"] += 1
         return task
 
-    def pending(self) -> int:
-        """返回当前待执行任务数。"""
-        return len(self._heap)
+    def cancel(self, name: str) -> bool:
+        """按名称取消尚未执行的任务。"""
+        for task in self._heap:
+            if task.name == name and name not in self._cancelled:
+                self._cancelled.add(name)
+                self.stats["cancelled"] += 1
+                return True
+        return False
 
-    def run_next(self) -> Tuple[str, str]:
-        """执行一个最高优先级任务，返回 (任务名, 状态)。"""
-        if not self._heap:
-            return ("", "empty")
-        task = heapq.heappop(self._heap)
-        try:
-            self._results[task.name] = task.fn()
-            self._stats["done"] += 1
-            return (task.name, "ok")
-        except Exception as exc:  # noqa: BLE001
-            if task.retries < self._max_retries:
-                task.retries += 1
-                heapq.heappush(self._heap, task)
-                return (task.name, f"retry:{task.retries}:{exc}")
-            self._stats["failed"] += 1
-            return (task.name, f"failed:{exc}")
-
-    def run_all(self) -> List[Tuple[str, str]]:
-        """清空队列并返回每次执行的 (任务名, 状态) 列表。"""
-        log: List[Tuple[str, str]] = []
+    def pop(self) -> Optional[Task]:
+        """取出下一个可执行任务，跳过已取消项。"""
         while self._heap:
-            log.append(self.run_next())
-        return log
+            task = heapq.heappop(self._heap)
+            if task.name in self._cancelled:
+                self._cancelled.discard(task.name)
+                continue
+            return task
+        return None
 
-    def stats(self) -> Dict[str, int]:
-        """返回调度统计。"""
-        return dict(self._stats)
+    def run_pending(self, limit: int = 100) -> List[object]:
+        """按优先级依次执行任务，返回结果列表。"""
+        results: List[object] = []
+        for _ in range(limit):
+            task = self.pop()
+            if task is None:
+                break
+            results.append(task.run())
+            self.stats["done"] += 1
+        return results
 
-    def result_of(self, name: str) -> Optional[Any]:
-        """获取任务执行结果。"""
-        return self._results.get(name)
+    def pending(self) -> List[str]:
+        """返回待执行任务名称（按优先级排序）。"""
+        return [t.name for t in sorted(self._heap) if t.name not in self._cancelled]
 
-
-def _demo_task(tag: str, value: int) -> TaskFn:
-    return lambda: f"{tag}={value}"
+    def __len__(self) -> int:
+        return len(self._heap) - len(self._cancelled)
 
 
 if __name__ == "__main__":
-    sched = TaskScheduler(max_retries=1)
-    sched.submit("low", _demo_task("low", 1), priority=9)
-    sched.submit("high", _demo_task("high", 2), priority=1)
-    sched.submit("mid", _demo_task("mid", 3), priority=5)
-    sched.submit("boom", lambda: 1 / 0, priority=2)
-    for name, status in sched.run_all():
-        print(f"{name:5s} -> {status}")
-    print("stats:", sched.stats())
-    print("high result:", sched.result_of("high"))
+    sched = TaskScheduler()
+    sched.submit("summarize", lambda: "summary result", priority=1)
+    sched.submit("translate", lambda: "translated text", priority=3)
+    sched.submit("notify", lambda: "notified", priority=2)
+    sched.cancel("translate")
+    print("pending:", sched.pending())
+    for out in sched.run_pending():
+        print("result:", out)
+    print("stats:", sched.stats)
