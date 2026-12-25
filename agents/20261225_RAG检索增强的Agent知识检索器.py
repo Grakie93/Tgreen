@@ -3,7 +3,7 @@ RAG 检索增强的 Agent 知识检索器
 Auto-generated module skeleton.
 """
 
-"""RAG 检索增强的 Agent 知识检索器 (2026-12-25)。"""
+"""RAG 检索增强的 Agent 知识检索器 (2026-12-25)"""
 from __future__ import annotations
 
 import math
@@ -13,98 +13,101 @@ from typing import Callable, Dict, List, Sequence, Tuple
 
 @dataclass
 class Chunk:
-    """知识片段。"""
-    chunk_id: str
+    """知识库中的一个文本片段。"""
+    doc_id: str
     text: str
-    vector: List[float] = field(default_factory=list)
+    embedding: List[float]
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise ValueError("chunk 文本不能为空")
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    """余弦相似度，零向量返回 0。"""
+    """余弦相似度；维度不一致时返回 0。"""
+    if len(a) != len(b) or not a:
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
-    return 0.0 if na == 0 or nb == 0 else dot / (na * nb)
+    return dot / (na * nb) if na and nb else 0.0
 
 
-class RAGRetriever:
-    """基于向量检索的 RAG 知识检索器，支持 top-k 召回与上下文拼接。
+class RagRetriever:
+    """基于向量召回 + 关键词加权的 RAG 知识检索器。
 
-    Args:
-        embed: 文本 -> 向量 的嵌入函数。
-        top_k: 默认召回条数。
-        min_score: 低于该相似度的片段被过滤。
+    支持注册文档片段、按查询召回 Top-K，并可注入一个 LLM 占位函数
+    将召回结果拼接为增强上下文后生成答案。
     """
 
-    def __init__(
-        self,
-        embed: Callable[[str], List[float]],
-        top_k: int = 3,
-        min_score: float = 0.2,
-    ) -> None:
-        self._embed = embed
+    def __init__(self, embed_fn: Callable[[str], List[float]],
+                 llm_fn: Callable[[str], str] | None = None,
+                 top_k: int = 3, alpha: float = 0.7) -> None:
+        self._embed = embed_fn
+        self._llm = llm_fn
         self.top_k = top_k
-        self.min_score = min_score
-        self._store: Dict[str, Chunk] = {}
+        self.alpha = alpha
+        self._chunks: List[Chunk] = []
 
-    def add_document(self, doc_id: str, text: str, chunk_size: int = 120) -> int:
-        """按固定长度切分文档并入库，返回新增片段数。"""
-        added = 0
-        for i in range(0, len(text), chunk_size):
-            seg = text[i: i + chunk_size].strip()
-            if not seg:
-                continue
-            cid = f"{doc_id}#{i // chunk_size}"
-            self._store[cid] = Chunk(cid, seg, self._embed(seg))
-            added += 1
-        return added
+    def add_chunks(self, chunks: Sequence[Chunk]) -> None:
+        """批量写入知识片段。"""
+        self._chunks.extend(chunks)
 
-    def search(self, query: str, top_k: int | None = None) -> List[Tuple[Chunk, float]]:
-        """按相似度降序返回 top-k 片段及分数。"""
-        k = top_k or self.top_k
+    def _keyword_score(self, query: str, text: str) -> float:
+        """简单词重叠率，作为向量的补充信号。"""
+        q = set(query.lower().split())
+        t = text.lower().split()
+        if not q or not t:
+            return 0.0
+        return sum(1 for w in t if w in q) / len(t)
+
+    def retrieve(self, query: str, k: int | None = None) -> List[Tuple[float, Chunk]]:
+        """返回按综合得分降序排列的 (score, Chunk) 列表。"""
+        k = k or self.top_k
         qv = self._embed(query)
-        scored = [
-            (c, _cosine(qv, c.vector))
-            for c in self._store.values()
-            if c.vector
-        ]
-        scored = [item for item in scored if item[1] >= self.min_score]
-        scored.sort(key=lambda x: x[1], reverse=True)
+        scored: List[Tuple[float, Chunk]] = []
+        for c in self._chunks:
+            sem = _cosine(qv, c.embedding)
+            kw = self._keyword_score(query, c.text)
+            scored.append((self.alpha * sem + (1 - self.alpha) * kw, c))
+        scored.sort(key=lambda p: p[0], reverse=True)
         return scored[:k]
 
-    def build_context(self, query: str, top_k: int | None = None) -> str:
-        """检索并拼装为可注入 LLM 的上下文文本。"""
-        hits = self.search(query, top_k)
-        if not hits:
-            return ""
-        return "\n---\n".join(f"[{c.chunk_id}] {c.text}" for c, _ in hits)
+    def build_context(self, query: str, k: int | None = None) -> str:
+        """将召回片段拼接为带编号的上下文文本。"""
+        hits = self.retrieve(query, k)
+        return "\n".join(f"[{i}] {c.text}" for i, (_, c) in enumerate(hits, 1))
 
-    def answer(self, query: str, llm: Callable[[str], str]) -> str:
-        """RAG 主流程：检索 -> 构造 prompt -> 调用占位 LLM。"""
-        ctx = self.build_context(query)
-        prompt = (
-            f"请基于以下资料回答问题，若无相关信息请说明。\n资料：\n{ctx}\n问题：{query}"
-        )
-        return llm(prompt)
+    def answer(self, query: str, k: int | None = None) -> Dict[str, object]:
+        """检索 + 生成；未注入 llm_fn 时只返回上下文。"""
+        context = self.build_context(query, k)
+        prompt = f"问题：{query}\n上下文：\n{context}\n请基于上下文回答。"
+        final = self._llm(prompt) if self._llm else ""
+        return {"query": query, "context": context, "answer": final}
 
 
 def _fake_embed(text: str) -> List[float]:
-    """占位嵌入函数：按字符哈希生成 8 维向量。"""
-    vec = [0.0] * 8
-    for ch in text:
-        vec[ord(ch) % 8] += 1.0
-    return vec
+    """占位向量函数：按字符哈希生成定长向量。"""
+    vec = [0.0] * 16
+    for ch in text.lower():
+        vec[ord(ch) % 16] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
 
 
-def _placeholder_llm(prompt: str) -> str:
-    """占位 LLM 调用。"""
-    return f"[LLM] prompt_len={len(prompt)}"
+def _fake_llm(prompt: str) -> str:
+    """占位 LLM 调用：真实环境替换为模型 API。"""
+    return f"[stub-llm] 收到 {len(prompt)} 字符的提示"
 
 
 if __name__ == "__main__":
-    rag = RAGRetriever(_fake_embed, top_k=2)
-    rag.add_document("rag", "RAG 通过检索外部知识增强生成质量。检索阶段召回相关片段，生成阶段拼接上下文。")
-    rag.add_document("agent", "Agent 可以调用工具并规划多步任务，检索器是其常见组件之一。")
-    for chunk, score in rag.search("检索增强生成"):
-        print(f"{chunk.chunk_id}  score={score:.3f}  {chunk.text[:40]}...")
-    print(rag.answer("什么是 RAG？", _placeholder_llm))
+    retriever = RagRetriever(embed_fn=_fake_embed, llm_fn=_fake_llm, top_k=2)
+    docs = [
+        Chunk("d1", "RAG 通过检索外部知识增强模型回答", _fake_embed("RAG 通过检索外部知识增强模型回答")),
+        Chunk("d2", "向量数据库用于存储嵌入向量", _fake_embed("向量数据库用于存储嵌入向量")),
+        Chunk("d3", "Agent 可以调用工具完成任务", _fake_embed("Agent 可以调用工具完成任务")),
+    ]
+    retriever.add_chunks(docs)
+    result = retriever.answer("RAG 知识检索")
+    print("CONTEXT:", result["context"].replace("\n", " | "))
+    print("ANSWER:", result["answer"])
