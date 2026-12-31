@@ -2,104 +2,136 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"sync"
 	"time"
 )
 
-// Entry 表示一条会话缓存项。
-type Entry struct {
-	Key       string
-	Value     string
+// Session 表示一个 LLM 会话缓存条目。
+type Session struct {
+	ID        string
+	CreatedAt time.Time
 	ExpiresAt time.Time
+	Payload   []byte
 }
 
-// Cache 是按 TTL 自动清理的会话缓存。
-type Cache struct {
-	mu      sync.Mutex
-	entries map[string]Entry
-	ttl     time.Duration
-	stop    chan struct{}
-	wg      sync.WaitGroup
+// Store 是并发安全的会话缓存接口，便于测试替换。
+type Store interface {
+	Get(id string) (*Session, bool)
+	Put(s *Session)
+	DeleteExpired(now time.Time) []string
+	Len() int
 }
 
-// NewCache 创建缓存并启动后台清理协程。
-func NewCache(ttl time.Duration) *Cache {
-	c := &Cache{entries: make(map[string]Entry), ttl: ttl, stop: make(chan struct{})}
-	c.wg.Add(1)
-	go c.janitor()
-	return c
+// MemStore 基于 map 的内存实现，写操作由互斥锁保护。
+type MemStore struct {
+	mu   sync.RWMutex
+	data map[string]*Session
 }
 
-// Set 写入一条缓存项。
-func (c *Cache) Set(key, value string) {
-	c.mu.Lock()
-	c.entries[key] = Entry{Key: key, Value: value, ExpiresAt: time.Now().Add(c.ttl)}
-	c.mu.Unlock()
+func NewMemStore() *MemStore { return &MemStore{data: make(map[string]*Session)} }
+
+func (m *MemStore) Get(id string) (*Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.data[id]
+	return s, ok
 }
 
-// Get 读取缓存项，过期则视为未命中。
-func (c *Cache) Get(key string) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	if !ok || time.Now().After(e.ExpiresAt) {
-		delete(c.entries, key)
-		return "", false
+func (m *MemStore) Put(s *Session) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[s.ID] = s
+}
+
+// DeleteExpired 删除所有已过期条目并返回被删 ID 列表。
+func (m *MemStore) DeleteExpired(now time.Time) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var expired []string
+	for id, s := range m.data {
+		if !now.Before(s.ExpiresAt) {
+			delete(m.data, id)
+			expired = append(expired, id)
+		}
 	}
-	return e.Value, true
+	return expired
 }
 
-// janitor 周期性清理过期项。
-func (c *Cache) janitor() {
-	defer c.wg.Done()
-	ticker := time.NewTicker(c.ttl / 2)
+func (m *MemStore) Len() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.data)
+}
+
+// Cleaner 以固定间隔清理过期会话，并通过 channel 汇报指标。
+type Cleaner struct {
+	store   Store
+	ttl     time.Duration
+	interval time.Duration
+	log     *slog.Logger
+	Removed chan int
+}
+
+func NewCleaner(store Store, ttl, interval time.Duration, log *slog.Logger) *Cleaner {
+	return &Cleaner{store: store, ttl: ttl, interval: interval, log: log, Removed: make(chan int, 1)}
+}
+
+// Run 阻塞直到 ctx 取消，每轮清理一次过期会话。
+func (c *Cleaner) Run(ctx context.Context) error {
+	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			c.log.Info("cleaner stopped", "reason", ctx.Err())
+			return nil
 		case <-ticker.C:
-			c.sweep()
-		case <-c.stop:
-			return
+			ids := c.store.DeleteExpired(time.Now())
+			if n := len(ids); n > 0 {
+				c.log.Info("expired sessions removed", "count", n, "remaining", c.store.Len())
+				select {
+				case c.Removed <- n:
+				default: // 非阻塞上报，避免拖慢清理
+				}
+			}
 		}
 	}
-}
-
-func (c *Cache) sweep() {
-	now := time.Now()
-	c.mu.Lock()
-	for k, e := range c.entries {
-		if now.After(e.ExpiresAt) {
-			delete(c.entries, k)
-		}
-	}
-	c.mu.Unlock()
-}
-
-// Close 停止后台清理并等待退出。
-func (c *Cache) Close() {
-	close(c.stop)
-	c.wg.Wait()
 }
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	store := NewMemStore()
+	if err := seed(store, 3, 500*time.Millisecond); err != nil {
+		log.Error("seed failed", "err", err)
+		os.Exit(1)
+	}
+	cleaner := NewCleaner(store, 500*time.Millisecond, 200*time.Millisecond, log)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-
-	cache := NewCache(300 * time.Millisecond)
-	defer cache.Close()
-
-	cache.Set("sess-1", "hello")
-	if v, ok := cache.Get("sess-1"); ok {
-		fmt.Printf("hit: %s\n", v)
+	if err := cleaner.Run(ctx); err != nil {
+		log.Error("cleaner error", "err", err)
+		os.Exit(1)
 	}
-
-	select {
-	case <-time.After(500 * time.Millisecond):
-		if _, ok := cache.Get("sess-1"); !ok {
-			fmt.Println("expired and evicted")
-		}
-	case <-ctx.Done():
-		fmt.Println("context done:", ctx.Err())
+	if store.Len() != 0 {
+		log.Error("expired sessions remain", "remaining", store.Len())
+		os.Exit(1)
 	}
+	log.Info("all sessions cleaned", "ttl", 500*time.Millisecond)
+}
+
+// seed 写入 n 个在指定 ttl 后过期的会话。
+func seed(store Store, n int, ttl time.Duration) error {
+	if n <= 0 {
+		return errors.New("n must be positive")
+	}
+	now := time.Now()
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("sess-%d", i)
+		store.Put(&Session{ID: id, CreatedAt: now, ExpiresAt: now.Add(time.Duration(i+1) * ttl / n), Payload: []byte("{}")})
+	}
+	return nil
 }
