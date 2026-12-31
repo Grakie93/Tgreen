@@ -3,131 +3,123 @@ package main
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 )
 
-// Task 表示一个 Agent 任务，优先级越高越先执行。
+// Task 表示一个待调度的 Agent 任务。
 type Task struct {
 	ID       string
-	Priority int
-	Run      func(context.Context) error
+	Priority int // 数值越大优先级越高
+	Payload  string
 }
 
-// taskHeap 基于 container/heap 实现最大堆，按优先级调度。
-type taskHeap []*Task
+// taskHeap 是实现 heap.Interface 的最大堆，按 Priority 排序。
+type taskHeap []Task
 
 func (h taskHeap) Len() int           { return len(h) }
 func (h taskHeap) Less(i, j int) bool { return h[i].Priority > h[j].Priority }
 func (h taskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *taskHeap) Push(x any)        { *h = append(*h, x.(*Task)) }
+func (h *taskHeap) Push(x any)        { *h = append(*h, x.(Task)) }
 func (h *taskHeap) Pop() any {
 	old := *h
 	n := len(old)
-	t := old[n-1]
-	old[n-1] = nil
+	item := old[n-1]
 	*h = old[:n-1]
-	return t
+	return item
 }
 
-// Scheduler 调度器，使用互斥锁保护堆，channel 通知新任务，context 控制退出。
+// Scheduler 基于优先级队列并发调度任务。
 type Scheduler struct {
-	mu      sync.Mutex
-	queue   taskHeap
-	notify  chan struct{}
-	done    chan struct{}
-	workers int
-	ctx     context.Context
-	cancel  context.CancelFunc
+	mu       sync.Mutex
+	pend     taskHeap
+	cond     *sync.Cond
+	workers  int
+	wg       sync.WaitGroup
+	done     chan string
+	errCount int
 }
 
-func NewScheduler(workers int) *Scheduler {
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Scheduler{
-		queue:   taskHeap{},
-		notify:  make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		workers: workers,
-		ctx:     ctx,
-		cancel:  cancel,
-	}
-	heap.Init(&s.queue)
+// NewScheduler 创建并启动指定数量的工作 goroutine。
+func NewScheduler(ctx context.Context, workers int) *Scheduler {
+	s := &Scheduler{workers: workers, done: make(chan string, 64)}
+	s.cond = sync.NewCond(&s.mu)
 	for i := 0; i < workers; i++ {
-		go s.worker(i)
+		s.wg.Add(1)
+		go s.worker(ctx, i)
 	}
 	return s
 }
 
-// Submit 提交任务；若调度器已关闭则返回错误。
-func (s *Scheduler) Submit(t *Task) error {
-	select {
-	case <-s.ctx.Done():
-		return fmt.Errorf("scheduler closed, reject task %s", t.ID)
-	default:
+// Enqueue 将任务压入优先级队列并通知等待的工作者。
+func (s *Scheduler) Enqueue(t Task) error {
+	if t.ID == "" {
+		return errors.New("task id 不能为空")
 	}
 	s.mu.Lock()
-	heap.Push(&s.queue, t)
+	heap.Push(&s.pend, t)
 	s.mu.Unlock()
-	select {
-	case s.notify <- struct{}{}:
-	default:
-	}
+	s.cond.Signal()
 	return nil
 }
 
-func (s *Scheduler) pop() (*Task, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.queue.Len() == 0 {
-		return nil, false
-	}
-	return heap.Pop(&s.queue).(*Task), true
-}
-
-func (s *Scheduler) worker(id int) {
+// worker 循环取出最高优先级任务并执行，支持 context 取消。
+func (s *Scheduler) worker(ctx context.Context, id int) {
+	defer s.wg.Done()
 	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-s.notify:
-			for {
-				t, ok := s.pop()
-				if !ok {
-					break
-				}
-				start := time.Now()
-				if err := t.Run(s.ctx); err != nil {
-					log.Printf("worker=%d task=%s prio=%d err=%v", id, t.ID, t.Priority, err)
-				} else {
-					log.Printf("worker=%d task=%s prio=%d cost=%s", id, t.ID, t.Priority, time.Since(start))
-				}
-			}
+		s.mu.Lock()
+		for s.pend.Len() == 0 && ctx.Err() == nil {
+			s.cond.Wait()
 		}
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		t := heap.Pop(&s.pend).(Task)
+		s.mu.Unlock()
+		if err := s.run(ctx, t); err != nil {
+			s.mu.Lock()
+			s.errCount++
+			s.mu.Unlock()
+			fmt.Printf("[worker-%d] 任务 %s 失败: %v\n", id, t.ID, err)
+			continue
+		}
+		fmt.Printf("[worker-%d] 任务 %s 完成 (prio=%d)\n", id, t.ID, t.Priority)
+		s.done <- t.ID
 	}
 }
 
-func (s *Scheduler) Shutdown() {
-	s.cancel()
+// run 模拟任务执行，可替换为真实业务逻辑。
+func (s *Scheduler) run(ctx context.Context, t Task) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	time.Sleep(20 * time.Millisecond)
+	return nil
+}
+
+// Wait 等待所有工作者退出并返回成功任务数与错误数。
+func (s *Scheduler) Wait() (int, int) {
+	s.wg.Wait()
 	close(s.done)
+	ok := 0
+	for range s.done {
+		ok++
+	}
+	return ok, s.errCount
 }
 
 func main() {
-	s := NewScheduler(2)
-	defer s.Shutdown()
-	for i, p := range []int{1, 5, 3, 5, 2} {
-		id := fmt.Sprintf("task-%d", i)
-		pr := p
-		if err := s.Submit(&Task{ID: id, Priority: pr, Run: func(ctx context.Context) error {
-			time.Sleep(10 * time.Millisecond)
-			if pr == 2 {
-				return fmt.Errorf("simulated failure")
-			}
-			return nil
-		}}); err != nil {
-			log.Printf("submit error: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s := NewScheduler(ctx, 3)
+	for i := 0; i < 10; i++ {
+		if err := s.Enqueue(Task{ID: fmt.Sprintf("t-%02d", i), Priority: i % 5, Payload: "work"}); err != nil {
+			fmt.Println("入队失败:", err)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
+	ok, fail := s.Wait()
+	fmt.Printf("调度结束: 成功=%d 失败=%d\n", ok, fail)
 }
