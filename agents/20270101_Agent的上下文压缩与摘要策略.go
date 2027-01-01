@@ -4,130 +4,100 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-	"os"
+	"log"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Msg 表示一条上下文消息；Tok 为估算 token 数。
+// Msg 表示 Agent 上下文中的一条消息。
 type Msg struct {
-	Role string
-	Text string
-	Tok  int
+	Role    string
+	Content string
+	Tokens  int
 }
 
-// Summary 表示对一段消息的压缩摘要。
-type Summary struct {
-	Text string
-	Tok  int
-	At   time.Time
+// Compressor 定义上下文压缩策略接口，便于替换与测试。
+type Compressor interface {
+	Compress(ctx context.Context, msgs []Msg, budget int) ([]Msg, error)
 }
 
-// Summarizer 将消息批量压缩为文本摘要。
-type Summarizer interface {
-	Summarize(ctx context.Context, msgs []Msg) (string, error)
+// SummaryCompressor 按 token 预算压缩：保留最新消息，旧消息合并为摘要。
+type SummaryCompressor struct {
+	SummaryTokens int
+	Timeout       time.Duration
+	mu            sync.Mutex
+	Runs          int64 // 可观测指标：压缩执行次数
 }
 
-// TruncSummarizer 用截断拼接实现摘要，tokPerChar 用于估算 token。
-type TruncSummarizer struct{ MaxChars, TokPerChar int }
-
-// Summarize 拼接文本并按 MaxChars 截断。
-func (s TruncSummarizer) Summarize(ctx context.Context, msgs []Msg) (string, error) {
+// Compress 先校验输入，再在超时控制下生成摘要并拼接保留消息。
+func (s *SummaryCompressor) Compress(ctx context.Context, msgs []Msg, budget int) ([]Msg, error) {
+	if budget <= 0 {
+		return nil, errors.New("budget must be positive")
+	}
+	s.mu.Lock()
+	s.Runs++
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
+	defer cancel()
+	type res struct {
+		out []Msg
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() { ch <- res{s.doCompress(msgs, budget)} }()
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
-	default:
+		return nil, fmt.Errorf("compress timeout: %w", ctx.Err())
+	case r := <-ch:
+		return r.out, r.err
 	}
-	var b strings.Builder
-	for _, m := range msgs {
-		b.WriteString(m.Role + ":" + m.Text + " | ")
-		if b.Len() >= s.MaxChars {
+}
+
+// doCompress 从尾部向前累加 token，超预算的旧消息折叠成单条摘要消息。
+func (s *SummaryCompressor) doCompress(msgs []Msg, budget int) ([]Msg, error) {
+	used, cut := 0, len(msgs)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if used+msgs[i].Tokens > budget {
 			break
 		}
+		used += msgs[i].Tokens
+		cut = i
 	}
-	out := b.String()
-	if len(out) > s.MaxChars {
-		out = out[:s.MaxChars]
+	if cut == 0 {
+		return append([]Msg(nil), msgs...), nil
 	}
-	if out == "" {
-		return "", errors.New("empty summary")
+	var b strings.Builder
+	for _, m := range msgs[:cut] {
+		fmt.Fprintf(&b, "%s: %s; ", m.Role, truncate(m.Content, 40))
 	}
-	return out, nil
+	summary := Msg{Role: "system", Content: "summary of " + fmt.Sprint(cut) + " msgs: " + b.String(), Tokens: s.SummaryTokens}
+	out := make([]Msg, 0, len(msgs)-cut+1)
+	out = append(out, summary)
+	return append(out, msgs[cut:]...), nil
 }
 
-// Compressor 在 token 超预算时触发摘要，保留最近尾部的未压缩消息。
-type Compressor struct {
-	mu       sync.Mutex
-	msgs     []Msg
-	budget   int
-	keepTail int
-	sum      Summarizer
-	log      *slog.Logger
-}
-
-// NewCompressor 构造压缩器并校验参数。
-func NewCompressor(budget, keepTail int, s Summarizer, log *slog.Logger) (*Compressor, error) {
-	if budget <= 0 || keepTail < 0 || s == nil {
-		return nil, errors.New("invalid compressor config")
+// truncate 按字符数截断内容，避免摘要无限膨胀。
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	return &Compressor{budget: budget, keepTail: keepTail, sum: s, log: log}, nil
-}
-
-// Add 追加消息，并在超预算时并发调用摘要。
-func (c *Compressor) Add(ctx context.Context, m Msg) error {
-	c.mu.Lock()
-	c.msgs = append(c.msgs, m)
-	total := 0
-	for _, x := range c.msgs {
-		total += x.Tok
-	}
-	if total <= c.budget || len(c.msgs) <= c.keepTail {
-		c.mu.Unlock()
-		c.log.Debug("under budget", "tokens", total)
-		return nil
-	}
-	cut := len(c.msgs) - c.keepTail
-	batch := append([]Msg(nil), c.msgs[:cut]...)
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	sum, err := c.sum.Summarize(ctx, batch)
-	if err != nil {
-		return fmt.Errorf("summarize: %w", err)
-	}
-	sm := Msg{Role: "summary", Text: sum, Tok: len(sum) / 4}
-	c.mu.Lock()
-	c.msgs = append([]Msg{sm}, c.msgs[cut:]...)
-	c.mu.Unlock()
-	c.log.Info("compressed", "batch", cut, "summary_tokens", sm.Tok)
-	return nil
-}
-
-// Snapshot 返回当前上下文的浅拷贝。
-func (c *Compressor) Snapshot() []Msg {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]Msg(nil), c.msgs...)
+	return string(r[:n]) + "..."
 }
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	c, err := NewCompressor(20, 2, TruncSummarizer{MaxChars: 60, TokPerChar: 4}, log)
+	msgs := make([]Msg, 0, 12)
+	for i := 0; i < 12; i++ {
+		msgs = append(msgs, Msg{Role: "user", Content: fmt.Sprintf("msg %d content", i), Tokens: 10})
+	}
+	c := &SummaryCompressor{SummaryTokens: 30, Timeout: 2 * time.Second}
+	out, err := c.Compress(context.Background(), msgs, 60)
 	if err != nil {
-		log.Error("init failed", "err", err)
-		os.Exit(1)
+		log.Fatalf("compress failed: %v", err)
 	}
-	ctx := context.Background()
-	for i := 0; i < 8; i++ {
-		if err := c.Add(ctx, Msg{Role: "user", Text: fmt.Sprintf("question %d about context window", i), Tok: 6}); err != nil {
-			log.Error("add failed", "err", err)
-			os.Exit(1)
-		}
-	}
-	for _, m := range c.Snapshot() {
-		fmt.Printf("%s: %s\n", m.Role, m.Text)
+	log.Printf("runs=%d input=%d output=%d", c.Runs, len(msgs), len(out))
+	for _, m := range out {
+		log.Printf("[%s] %s (tokens=%d)", m.Role, m.Content, m.Tokens)
 	}
 }
