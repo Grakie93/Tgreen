@@ -1,124 +1,121 @@
-// Multi-Agent 消息总线：基于 channel 的发布订阅总线，支持并发安全的订阅/退订与消息广播。
+// 多智能体协作消息总线 (2027-01-01)
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Message 是智能体间传递的一条消息。
+// Message 总线投递的消息
 type Message struct {
-	From    string // 发送方智能体 ID
-	Topic   string // 主题，用于路由
-	Payload string // 载荷内容
-	TS      time.Time
+	From, To, Body string
+	Seq            uint64
 }
 
-// Bus 是消息总线，按主题分发消息给订阅者。
+// Bus 并发安全的消息总线
 type Bus struct {
-	mu   sync.RWMutex
-	subs map[string]map[int]chan<- Message // topic -> subID -> channel
-	next atomic.Int64
+	mu       sync.RWMutex
+	subs     map[string]chan Message
+	seq      atomic.Uint64
+	metrics  *Metrics
 }
 
-// NewBus 创建消息总线。
+// Metrics 可观测性指标
+type Metrics struct {
+	Published atomic.Int64
+	Delivered atomic.Int64
+	Dropped   atomic.Int64
+}
+
+// NewBus 创建消息总线
 func NewBus() *Bus {
-	return &Bus{subs: make(map[string]map[int]chan<- Message)}
+	return &Bus{subs: make(map[string]chan Message), metrics: &Metrics{}}
 }
 
-// Subscribe 订阅指定主题，返回订阅 ID 与只读消息通道，以及取消订阅函数。
-func (b *Bus) Subscribe(ctx context.Context, topic string, buf int) (int, <-chan Message, func()) {
-	ch := make(chan Message, buf)
-	id := int(b.next.Add(1))
+// Subscribe 注册智能体收件箱（带缓冲，避免阻塞发布者）
+func (b *Bus) Subscribe(ctx context.Context, agent string, size int) (<-chan Message, error) {
+	if agent == "" || size <= 0 {
+		return nil, errors.New("invalid subscribe args")
+	}
 	b.mu.Lock()
-	if _, ok := b.subs[topic]; !ok {
-		b.subs[topic] = make(map[int]chan<- Message)
+	defer b.mu.Unlock()
+	if _, ok := b.subs[agent]; ok {
+		return nil, fmt.Errorf("agent %q already subscribed", agent)
 	}
-	b.subs[topic][id] = ch
-	b.mu.Unlock()
-	cancel := func() {
-		b.mu.Lock()
-		if m, ok := b.subs[topic]; ok {
-			delete(m, id)
-			close(ch)
-		}
-		b.mu.Unlock()
-	}
-	go func() { <-ctx.Done(); cancel() }()
-	return id, ch, cancel
+	ch := make(chan Message, size)
+	b.subs[agent] = ch
+	go func() { <-ctx.Done(); b.Unsubscribe(agent) }() // 资源清理：随上下文取消退订
+	return ch, nil
 }
 
-// Publish 广播一条消息，若通道已满则丢弃并记录，避免阻塞发布方。
-func (b *Bus) Publish(msg Message) int {
-	msg.TS = time.Now()
-	b.mu.RLock()
-	targets := b.subs[msg.Topic]
-	b.mu.RUnlock()
-	delivered := 0
-	for _, ch := range targets {
-		select {
-		case ch <- msg:
-			delivered++
-		default:
-			log.Printf("bus: drop msg topic=%s from=%s (subscriber backpressure)", msg.Topic, msg.From)
-		}
+// Unsubscribe 退订并关闭通道
+func (b *Bus) Unsubscribe(agent string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ch, ok := b.subs[agent]; ok {
+		close(ch)
+		delete(b.subs, agent)
 	}
-	return delivered
 }
 
-// Stats 返回当前订阅总数，用于可观测性输出。
-func (b *Bus) Stats() int {
+// Publish 非阻塞投递，队列满时丢弃并计数
+func (b *Bus) Publish(ctx context.Context, msg Message) error {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	n := 0
-	for _, m := range b.subs {
-		n += len(m)
+	ch, ok := b.subs[msg.To]
+	if !ok {
+		return fmt.Errorf("unknown recipient %q", msg.To)
 	}
-	return n
+	msg.Seq = b.seq.Add(1)
+	select {
+	case ch <- msg:
+		b.metrics.Published.Add(1)
+		b.metrics.Delivered.Add(1)
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		b.metrics.Dropped.Add(1)
+		return fmt.Errorf("inbox of %q full, message dropped", msg.To)
+	}
+	return nil
+}
+
+// Snapshot 结构化指标输出
+func (b *Bus) Snapshot() string {
+	m := b.metrics
+	return fmt.Sprintf(`{"published":%d,"delivered":%d,"dropped":%d}`,
+		m.Published.Load(), m.Delivered.Load(), m.Dropped.Load())
 }
 
 func main() {
-	log.SetFlags(log.Ltime)
-	bus := NewBus()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	// 智能体 A、B 订阅 "tasks"，智能体 C 订阅 "results"
-	_, chA, cancelA := bus.Subscribe(ctx, "tasks", 8)
-	_, chB, cancelB := bus.Subscribe(ctx, "tasks", 8)
-	_, chC, cancelC := bus.Subscribe(ctx, "results", 8)
-	defer cancelA()
-	defer cancelB()
-	defer cancelC()
-
+	bus := NewBus()
 	var wg sync.WaitGroup
-	consume := func(name string, ch <-chan Message) {
-		defer wg.Done()
-		for msg := range ch {
-			fmt.Printf("agent %s received [%s] %s\n", name, msg.From, msg.Payload)
-			if name == "A" && msg.Topic == "tasks" {
-				// A 处理任务后向 results 发布结果
-				bus.Publish(Message{From: "A", Topic: "results", Payload: "done:" + msg.Payload})
-			}
+	for _, name := range []string{"planner", "worker"} {
+		inbox, err := bus.Subscribe(ctx, name, 2)
+		if err != nil {
+			log.Fatalf("subscribe: %v", err)
 		}
+		wg.Add(1)
+		go func(agent string, ch <-chan Message) { // 消费协程
+			defer wg.Done()
+			for msg := range ch {
+				log.Printf("[%s] from=%s seq=%d body=%q", agent, msg.From, msg.Seq, msg.Body)
+			}
+		}(name, inbox)
 	}
-	wg.Add(3)
-	go consume("A", chA)
-	go consume("B", chB)
-	go consume("C", chC)
-
-	n := bus.Publish(Message{From: "router", Topic: "tasks", Payload: "collect-metrics"})
-	fmt.Printf("published to %d subscribers, active subs=%d\n", n, bus.Stats())
-
-	// 等待结果消息落地
-	time.Sleep(300 * time.Millisecond)
-	cancel() // 触发取消，关闭通道
+	if err := bus.Publish(ctx, Message{From: "planner", To: "worker", Body: "拆解任务"}); err != nil {
+		log.Printf("publish: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	bus.Unsubscribe("worker")
+	bus.Unsubscribe("planner")
 	wg.Wait()
-	fmt.Println("bus shutdown complete")
-	os.Exit(0)
+	log.Printf("metrics: %s", bus.Snapshot())
 }
