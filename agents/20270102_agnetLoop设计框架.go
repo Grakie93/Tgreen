@@ -2,110 +2,136 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync"
+	"log/slog"
+	"os"
+	"sync/atomic"
 	"time"
 )
 
-// Step 表示 Agent Loop 的一次迭代单元，可返回下一轮是否继续。
-type Step interface {
-	Run(ctx context.Context) (done bool, err error)
-	Name() string
+// Step 表示 Agent Loop 中的一次规划/执行迭代。
+type Step struct {
+	Index     int
+	Action    string
+	Observation string
+	Err       error
 }
 
-// Loop 调度器：显式并发控制、日志与指标。
+// Planner 负责根据历史步骤产出下一步动作；Loop 只依赖该接口，便于测试替换。
+type Planner interface {
+	Plan(ctx context.Context, history []Step) (string, error)
+}
+
+// Executor 执行动作并返回观察结果。
+type Executor interface {
+	Exec(ctx context.Context, action string) (string, error)
+}
+
+// Loop 是显式并发控制的 Agent 循环：每轮串行规划+执行，支持最大步数、超时与取消。
 type Loop struct {
-	Steps   []Step
-	MaxIter int
-	mu      sync.Mutex
-	runs    int
-	errs    int
+	Planner  Planner
+	Executor Executor
+	MaxSteps int
+	Timeout  time.Duration
+	Log      *slog.Logger
+
+	steps atomic.Int64 // 可观测指标：已执行步数
 }
 
-// Run 顺序执行步骤，直到完成、达到上限或出错。
-func (l *Loop) Run(ctx context.Context) error {
-	for i := 0; i < l.MaxIter; i++ {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+// Run 运行循环，返回完整历史；错误通过 errors.Is 可判别 ctx 取消/超时。
+func (l *Loop) Run(ctx context.Context) ([]Step, error) {
+	if l.MaxSteps <= 0 {
+		return nil, errors.New("max steps must be positive")
+	}
+	if l.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, l.Timeout)
+		defer cancel()
+	}
+	var history []Step
+	for i := 0; i < l.MaxSteps; i++ {
+		// 每轮开始前检查取消，保证 goroutine 及时退出。
+		if err := ctx.Err(); err != nil {
+			return history, fmt.Errorf("loop step %d: %w", i, err)
 		}
-		done, err := l.oneRound(ctx)
+		step, done, err := l.once(ctx, i, history)
 		if err != nil {
-			l.mu.Lock()
-			l.errs++
-			l.mu.Unlock()
-			return fmt.Errorf("round %d: %w", i, err)
+			return history, err
 		}
-		l.mu.Lock()
-		l.runs++
-		l.mu.Unlock()
-		fmt.Printf("{\"event\":\"round\",\"iter\":%d,\"done\":%v}\n", i, done)
+		history = append(history, step)
+		l.steps.Add(1)
+		l.Log.Info("agent step", "index", i, "action", step.Action, "done", done)
 		if done {
-			return nil
+			return history, nil
 		}
 	}
-	return fmt.Errorf("max iterations %d reached", l.MaxIter)
+	return history, fmt.Errorf("loop reached max steps %d", l.MaxSteps)
 }
 
-// oneRound 用 goroutine + channel 并发执行全部步骤并汇总首个错误。
-func (l *Loop) oneRound(ctx context.Context) (bool, error) {
-	type res struct {
-		name string
-		done bool
-		err  error
+// once 执行单轮：规划 -> 执行，错误包装后向上传播，不做静默吞掉。
+func (l *Loop) once(ctx context.Context, i int, history []Step) (Step, bool, error) {
+	action, err := l.Planner.Plan(ctx, history)
+	if err != nil {
+		return Step{Index: i, Err: err}, false, fmt.Errorf("plan step %d: %w", i, err)
 	}
-	ch := make(chan res, len(l.Steps))
-	var wg sync.WaitGroup
-	for _, s := range l.Steps {
-		wg.Add(1)
-		go func(s Step) {
-			defer wg.Done()
-			d, err := s.Run(ctx)
-			ch <- res{s.Name(), d, err}
-		}(s)
+	if action == "" {
+		return Step{Index: i}, true, nil // 空动作视为终止信号
 	}
-	wg.Wait()
-	close(ch)
-	allDone := true
-	for r := range ch {
-		if r.err != nil {
-			return false, fmt.Errorf("step %s: %w", r.name, r.err)
-		}
-		allDone = allDone && r.done
+	obs, err := l.Executor.Exec(ctx, action)
+	step := Step{Index: i, Action: action, Observation: obs, Err: err}
+	if err != nil {
+		return step, false, fmt.Errorf("exec step %d: %w", i, err)
 	}
-	return allDone, nil
+	return step, false, nil
 }
 
-// 示例步骤：模拟工具调用。
-type toolStep struct {
-	name  string
-	delay time.Duration
-	calls *int
+// seqPlanner 是示例规划器：前两步搜索，第三步收尾。
+type seqPlanner struct{ n int }
+
+func (p *seqPlanner) Plan(ctx context.Context, history []Step) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	p.n++
+	switch {
+	case len(history) == 0:
+		return "search:topic", nil
+	case len(history) == 1:
+		return "fetch:doc", nil
+	default:
+		return "", nil // 终止
+	}
 }
 
-func (t *toolStep) Name() string { return t.name }
-func (t *toolStep) Run(ctx context.Context) (bool, error) {
+// echoExecutor 是示例执行器：带轻微延迟以模拟真实 I/O。
+type echoExecutor struct{}
+
+func (echoExecutor) Exec(ctx context.Context, action string) (string, error) {
 	select {
-	case <-time.After(t.delay):
+	case <-time.After(5 * time.Millisecond):
+		return "ok:" + action, nil
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return "", ctx.Err()
 	}
-	*t.calls++
-	return *t.calls >= 2, nil
 }
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	calls := 0
-	l := &Loop{MaxIter: 3, Steps: []Step{
-		&toolStep{name: "fetch", delay: 20 * time.Millisecond, calls: &calls},
-		&toolStep{name: "think", delay: 10 * time.Millisecond, calls: &calls},
-	}}
-	if err := l.Run(ctx); err != nil {
-		fmt.Printf("{\"event\":\"error\",\"msg\":%q}\n", err.Error())
-		return
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	loop := &Loop{
+		Planner:  &seqPlanner{},
+		Executor: echoExecutor{},
+		MaxSteps: 5,
+		Timeout:  2 * time.Second,
+		Log:      logger,
 	}
-	fmt.Printf("{\"event\":\"done\",\"runs\":%d,\"errs\":%d}\n", l.runs, l.errs)
+	history, err := loop.Run(context.Background())
+	for _, s := range history {
+		fmt.Printf("step=%d action=%q obs=%q err=%v\n", s.Index, s.Action, s.Observation, s.Err)
+	}
+	if err != nil {
+		logger.Error("agent loop failed", "err", err)
+		os.Exit(1)
+	}
+	fmt.Printf("done steps=%d\n", loop.steps.Load())
 }
